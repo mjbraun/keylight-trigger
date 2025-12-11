@@ -394,7 +394,8 @@ monitor_camera() {
     log "Starting camera monitor..."
 
     # Stream system logs for camera power state changes
-    log stream --predicate 'subsystem contains "com.apple.UVCExtension" and composedMessage contains "Post PowerLog"' 2>/dev/null | \
+    # Note: Must use /usr/bin/log to avoid conflict with our log() function
+    /usr/bin/log stream --predicate 'subsystem contains "com.apple.UVCExtension" and composedMessage contains "Post PowerLog"' 2>/dev/null | \
     while IFS= read -r line; do
         # Extract power state from log line
         # Looking for: "VDCAssistant_Power_State" = On  or  "VDCAssistant_Power_State" = Off
@@ -450,6 +451,30 @@ generate_plist() {
 EOF
 }
 
+# Check if script is in a macOS protected location (requires Gatekeeper approval)
+check_gatekeeper() {
+    local script_dir
+    script_dir=$(dirname "$SCRIPT_PATH")
+
+    # Protected locations that require special permissions for LaunchAgents
+    local protected_paths=("$HOME/Desktop" "$HOME/Downloads" "$HOME/Documents")
+
+    for protected in "${protected_paths[@]}"; do
+        if [[ "$script_dir" == "$protected"* ]]; then
+            return 0  # Is in protected location
+        fi
+    done
+    return 1  # Not in protected location
+}
+
+# Remove quarantine attribute from script
+remove_quarantine() {
+    if xattr -l "$SCRIPT_PATH" 2>/dev/null | grep -q "com.apple.quarantine"; then
+        echo "Removing quarantine attribute..."
+        xattr -d com.apple.quarantine "$SCRIPT_PATH" 2>/dev/null || true
+    fi
+}
+
 # Install the LaunchAgent
 install_agent() {
     echo "Installing Elgato Light camera sync..."
@@ -464,6 +489,38 @@ install_agent() {
     fi
 
     echo ""
+
+    # Remove quarantine attribute (in case downloaded from internet)
+    remove_quarantine
+
+    # Check for macOS security restrictions
+    # LaunchAgents cannot execute scripts from Desktop/Downloads/Documents
+    # due to TCC (Transparency, Consent, and Control) restrictions
+    if check_gatekeeper; then
+        echo ""
+        echo "WARNING: Script is in a macOS protected location."
+        echo ""
+        echo "LaunchAgents cannot execute scripts from Desktop, Downloads, or Documents"
+        echo "due to macOS security restrictions (TCC/Gatekeeper)."
+        echo ""
+        echo "The script will be copied to ~/.local/bin/ for installation."
+        echo ""
+
+        # Create ~/.local/bin if needed
+        local install_dir="$HOME/.local/bin"
+        mkdir -p "$install_dir"
+
+        # Copy script to safe location
+        local new_script_path="$install_dir/elgato-light.sh"
+        cp "$SCRIPT_PATH" "$new_script_path"
+        chmod +x "$new_script_path"
+
+        # Update SCRIPT_PATH for the plist generation
+        SCRIPT_PATH="$new_script_path"
+
+        echo "Copied to: $SCRIPT_PATH"
+        echo ""
+    fi
 
     # Unload existing agent if present
     if [[ -f "$PLIST_PATH" ]]; then
@@ -482,16 +539,53 @@ install_agent() {
     echo "Loading LaunchAgent..."
     if launchctl load -w "$PLIST_PATH"; then
         echo ""
-        echo "Installation complete!"
-        echo ""
-        echo "The light will now automatically turn on when your camera activates"
-        echo "and turn off when it deactivates."
-        echo ""
-        echo "Logs: $LOG_FILE"
-        echo "       /tmp/elgato-light-stdout.log"
-        echo "       /tmp/elgato-light-stderr.log"
-        echo ""
-        echo "To uninstall: $0 uninstall"
+        echo "Verifying LaunchAgent started correctly..."
+        sleep 2
+
+        # Check if agent is actually running (not failed)
+        local agent_status
+        agent_status=$(launchctl list | grep "$PLIST_NAME" | awk '{print $1}')
+
+        if [[ "$agent_status" == "-" ]]; then
+            # Agent is running (- means no exit code, i.e., still running)
+            echo ""
+            echo "Installation complete!"
+            echo ""
+            echo "The light will now automatically turn on when your camera activates"
+            echo "and turn off when it deactivates."
+            echo ""
+            echo "Logs: $LOG_FILE"
+            echo "       /tmp/elgato-light-stdout.log"
+            echo "       /tmp/elgato-light-stderr.log"
+            echo ""
+            echo "To uninstall: $0 uninstall"
+        else
+            # Agent exited with an error
+            echo ""
+            echo "WARNING: LaunchAgent started but exited with code $agent_status"
+            echo ""
+            local stderr_content
+            stderr_content=$(cat /tmp/elgato-light-stderr.log 2>/dev/null | tail -5)
+            if [[ -n "$stderr_content" ]]; then
+                echo "Error log:"
+                echo "$stderr_content"
+                echo ""
+            fi
+
+            if echo "$stderr_content" | grep -q "Operation not permitted"; then
+                echo "This is a macOS security restriction. To fix:"
+                echo ""
+                echo "  1. Move the script outside Desktop/Downloads/Documents:"
+                echo "     mkdir -p ~/.local/bin"
+                echo "     cp \"$SCRIPT_PATH\" ~/.local/bin/"
+                echo "     ~/.local/bin/elgato-light.sh install"
+                echo ""
+                echo "  2. Or grant Full Disk Access to /bin/bash:"
+                echo "     System Settings > Privacy & Security > Full Disk Access"
+                echo "     Click + and add /bin/bash (press Cmd+Shift+G to type path)"
+            fi
+            return 1
+        fi
     else
         echo "Failed to load LaunchAgent"
         return 1
